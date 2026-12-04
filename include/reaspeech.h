@@ -18,10 +18,9 @@
  *     *any* thread. Copy the string immediately and serialize calls to
  *     reaspeech_poll() (e.g. behind a mutex) if polling from multiple
  *     threads.
- *   - MODELS_PATH may be set in the environment before the first call to
- *     select where Whisper/VAD models are downloaded and cached. It
- *     defaults to a "models" directory relative to the process's current
- *     working directory.
+ *   - The optional JSON "modelsPath" string selects where a job downloads
+ *     and caches Whisper and VAD models. If omitted or null, the job uses
+ *     MODELS_PATH or defaults to "models" in the current working directory.
  */
 
 #ifndef REASPEECH_H

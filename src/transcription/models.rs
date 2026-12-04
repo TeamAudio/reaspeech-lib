@@ -21,13 +21,14 @@ pub struct ModelBundle {
 pub fn ensure_model(
     job_id: &str,
     model_name: &str,
+    models_dir: &Path,
     context: &WorkerContext,
 ) -> Result<ModelBundle, String> {
     if !config::WHISPER_MODELS.contains(&model_name) {
         return Err("Unknown Whisper model".into());
     }
 
-    let directory = models_directory()?.join(format!("candle-whisper-{model_name}"));
+    let directory = models_dir.join(format!("candle-whisper-{model_name}"));
     fs::create_dir_all(&directory)
         .map_err(|error| format!("Could not create model directory: {error}"))?;
     let fetch = |filename: &str, description: &str| {
@@ -67,19 +68,24 @@ pub fn ensure_model(
     })
 }
 
-pub fn ensure_vad_model(job_id: &str, context: &WorkerContext) -> Result<PathBuf, String> {
+pub fn ensure_vad_model(
+    job_id: &str,
+    models_dir: &Path,
+    context: &WorkerContext,
+) -> Result<PathBuf, String> {
     ensure_download(
         job_id,
         context,
-        models_directory()?.join(config::VAD_MODEL_FILENAME),
+        models_dir.join(config::VAD_MODEL_FILENAME),
         config::VAD_MODEL_URL,
         "Silero VAD model",
     )
 }
 
-fn models_directory() -> Result<PathBuf, String> {
-    let models_dir = std::env::var_os("MODELS_PATH")
-        .map(PathBuf::from)
+pub(super) fn models_directory(models_path: Option<&Path>) -> Result<PathBuf, String> {
+    let models_dir = models_path
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("MODELS_PATH").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("models"));
     fs::create_dir_all(&models_dir)
         .map_err(|error| format!("Could not create model directory: {error}"))?;

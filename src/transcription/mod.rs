@@ -8,7 +8,8 @@ mod vad;
 
 use audio::decode_audio_16khz_mono;
 use inference::transcribe;
-use models::{ensure_model, ensure_vad_model};
+use models::{ensure_model, ensure_vad_model, models_directory};
+use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -26,6 +27,7 @@ pub struct Request {
     pub job_id: String,
     pub source: AudioSource,
     pub model_name: String,
+    pub models_path: Option<PathBuf>,
     pub language: Option<String>,
     pub translate: bool,
     pub vad: bool,
@@ -103,10 +105,11 @@ where
 
     emit_stage(&request.job_id, "Checking model assets", 0);
     let assets_started = Instant::now();
-    let model = ensure_model(&request.job_id, &request.model_name, context)?;
+    let models_dir = models_directory(request.models_path.as_deref())?;
+    let model = ensure_model(&request.job_id, &request.model_name, &models_dir, context)?;
     let vad_model = request
         .vad
-        .then(|| ensure_vad_model(&request.job_id, context))
+        .then(|| ensure_vad_model(&request.job_id, &models_dir, context))
         .transpose()?;
     inference::profile_job(
         &request.job_id,

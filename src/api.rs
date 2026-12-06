@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -24,6 +24,12 @@ static RETURN_VALUE: OnceLock<Mutex<CString>> = OnceLock::new();
 #[serde(deny_unknown_fields)]
 pub struct JobOptions {
     pub model: String,
+    #[serde(
+        default,
+        rename = "modelsPath",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub models_path: Option<PathBuf>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
@@ -46,6 +52,7 @@ impl Default for JobOptions {
     fn default() -> Self {
         Self {
             model: "small".into(),
+            models_path: None,
             language: None,
             translate: false,
             vad: false,
@@ -201,6 +208,7 @@ fn start_source(source: AudioSource, options: JobOptions) -> Result<String, Stri
         job_id: job_id.clone(),
         source,
         model_name: options.model,
+        models_path: options.models_path,
         language: options.language.filter(|value| !value.is_empty()),
         translate: options.translate,
         vad: options.vad,
@@ -440,6 +448,7 @@ pub unsafe extern "C" fn start_vararg(arglist: *mut *mut c_void, count: c_int) -
             audio,
             JobOptions {
                 model: model.to_owned(),
+                models_path: None,
                 language: Some(language.to_owned()),
                 translate,
                 vad,
@@ -701,6 +710,7 @@ mod tests {
             options,
             JobOptions {
                 model: "small".into(),
+                models_path: None,
                 language: None,
                 translate: false,
                 vad: false,
@@ -710,6 +720,17 @@ mod tests {
                 start_ms: None,
                 end_ms: None,
             }
+        );
+    }
+
+    #[test]
+    fn job_options_accept_models_path() {
+        let options: JobOptions =
+            serde_json::from_str(r#"{"model":"small","modelsPath":"custom models"}"#).unwrap();
+        assert_eq!(options.models_path, Some("custom models".into()));
+        assert_eq!(
+            serde_json::to_value(options).unwrap()["modelsPath"],
+            "custom models"
         );
     }
 

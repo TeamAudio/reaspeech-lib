@@ -48,6 +48,7 @@ For named options and future extensibility, use `ReaSpeech_StartEx`. Its
 | `JobOptions` field | Type | Required | Default |
 | --- | --- | --- | --- |
 | `model` | String | Yes | — |
+| `modelsPath` | String | No | `MODELS_PATH` or the host's default models directory |
 | `language` | String | No | Automatic language detection |
 | `translate` | Boolean | No | `false` |
 | `vad` | Boolean | No | `false` |

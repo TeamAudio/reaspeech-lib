@@ -5,7 +5,9 @@ pub const MEL_FILTERS_80_URL: &str =
 pub const MEL_FILTERS_128_URL: &str =
     "https://raw.githubusercontent.com/huggingface/candle/main/candle-examples/examples/whisper/melfilters128.bytes";
 
+#[cfg(feature = "vad")]
 pub const VAD_MODEL_FILENAME: &str = "silero-vad-v6.2.1.onnx";
+#[cfg(feature = "vad")]
 pub const VAD_MODEL_URL: &str =
     "https://github.com/snakers4/silero-vad/raw/v6.2.1/src/silero_vad/data/silero_vad.onnx";
 

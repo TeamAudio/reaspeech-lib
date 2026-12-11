@@ -151,13 +151,24 @@ loop {
 
 ## C API
 
-Applications written in C, C++, or any language with a C FFI can embed
-ReaSpeech directly, without REAPER. Build the library without the
-`reaper-extension` feature (its default REAPER dependencies are skipped):
+Applications written in C, C++, or any language with a C FFI can embed ReaSpeech
+without REAPER or ONNX Runtime:
 
 ```sh
 cargo build --release --no-default-features
 ```
+
+Default Cargo builds include both `reaper-extension` and `vad`. To embed
+ReaSpeech with built-in VAD, build with
+`cargo build --release --no-default-features --features vad`. Rust consumers
+can set `default-features = false` on the `reaspeech` dependency and add
+`features = ["vad"]` if they need built-in VAD.
+
+With VAD off (the default for every job), ReaSpeech transcribes the requested
+audio range directly. To use speech regions from your application's VAD,
+submit one job per region using `startMs` and `endMs`, or pass the region's PCM
+samples directly. If a build without the `vad` feature receives a request with
+VAD enabled, the start call returns an error.
 
 This produces a `cdylib` (`libreaspeech.so`/`.dylib`/`reaspeech.dll`) and a
 `staticlib` (`libreaspeech.a`/`reaspeech.lib`) alongside the usual `rlib`.
@@ -168,7 +179,7 @@ which declares the exported functions:
 #include "reaspeech.h"
 
 char job_id[64];
-if (!reaspeech_start("speech.wav", "small", NULL, false, true, false, NULL,
+if (!reaspeech_start("speech.wav", "small", NULL, false, false, false, NULL,
                       job_id, sizeof job_id)) {
     fprintf(stderr, "start failed: %s\n", job_id);
     return 1;

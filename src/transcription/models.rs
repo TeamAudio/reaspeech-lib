@@ -68,6 +68,7 @@ pub fn ensure_model(
     })
 }
 
+#[cfg(feature = "vad")]
 pub fn ensure_vad_model(
     job_id: &str,
     models_dir: &Path,

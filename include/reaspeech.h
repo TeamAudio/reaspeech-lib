@@ -5,6 +5,9 @@
  * cdylib/staticlib via `cargo build --release --no-default-features`).
  * File-input functions also back the REAPER extension's Lua API; see README.md
  * for the JSON event and JobOptions formats, which are identical here.
+ * This build excludes ONNX Runtime. Add `--features vad` to enable built-in
+ * VAD. If VAD is requested from a build without that feature, the start
+ * function returns false and writes an error to the output buffer.
  *
  * Threading model:
  *   - Each call starts a detached worker thread that reports progress by

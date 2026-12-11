@@ -10,7 +10,8 @@ name = "reaspeech"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
-default = ["reaper-extension"]
+default = ["reaper-extension", "vad"]
+vad = ["dep:ndarray", "dep:ort"]
 reaper-extension = [
     "dep:reaper-low",
     "dep:reaper-macros",
@@ -28,8 +29,8 @@ byteorder = "1"
 candle-core = "0.11"
 candle-nn = "0.11"
 candle-transformers = "0.11"
-ndarray = "0.17"
-ort = { version = "=2.0.0-rc.15", features = ["ndarray"] }
+ndarray = { version = "0.17", optional = true }
+ort = { version = "=2.0.0-rc.15", features = ["ndarray"], optional = true }
 reaper-low = { git = "https://github.com/helgoboss/reaper-rs.git", branch = "master", optional = true }
 reaper-macros = { git = "https://github.com/helgoboss/reaper-rs.git", branch = "master", optional = true }
 reaper-medium = { git = "https://github.com/helgoboss/reaper-rs.git", branch = "master", optional = true }

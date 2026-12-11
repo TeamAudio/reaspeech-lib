@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 mod audio;
 mod inference;
 mod models;
+#[cfg(feature = "vad")]
 mod vad;
 
 use audio::decode_audio_16khz_mono;
 use inference::transcribe;
-use models::{ensure_model, ensure_vad_model, models_directory};
+use models::{ensure_model, models_directory};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -30,6 +31,7 @@ pub struct Request {
     pub models_path: Option<PathBuf>,
     pub language: Option<String>,
     pub translate: bool,
+    #[cfg(feature = "vad")]
     pub vad: bool,
     pub words: bool,
     pub hotwords: Option<String>,
@@ -107,9 +109,10 @@ where
     let assets_started = Instant::now();
     let models_dir = models_directory(request.models_path.as_deref())?;
     let model = ensure_model(&request.job_id, &request.model_name, &models_dir, context)?;
+    #[cfg(feature = "vad")]
     let vad_model = request
         .vad
-        .then(|| ensure_vad_model(&request.job_id, &models_dir, context))
+        .then(|| models::ensure_vad_model(&request.job_id, &models_dir, context))
         .transpose()?;
     inference::profile_job(
         &request.job_id,
@@ -124,6 +127,7 @@ where
         &request.job_id,
         audio,
         &model,
+        #[cfg(feature = "vad")]
         vad_model.as_deref(),
         request.language.as_deref(),
         request.translate,

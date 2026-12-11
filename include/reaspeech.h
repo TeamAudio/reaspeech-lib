@@ -19,7 +19,7 @@
  *     reaspeech_poll() (e.g. behind a mutex) if polling from multiple
  *     threads.
  *   - The optional JSON "modelsPath" string selects where a job downloads
- *     and caches Whisper and VAD models. If omitted or null, the job uses
+ *     and caches speech and VAD models. If omitted or null, the job uses
  *     MODELS_PATH or defaults to "models" in the current working directory.
  */
 
@@ -39,7 +39,8 @@ extern "C" {
  *
  * `audio_path` and `model_name` are required; `language`, `hotwords`, and
  * their absence may be signaled with NULL. `model_name` must be one of
- * "small", "medium", "large-v3", or "large-v3-turbo".
+ * "small", "medium", "large-v3", "large-v3-turbo", "parakeet-tdt-0.6b-v2",
+ * or "parakeet-tdt-0.6b-v3".
  *
  * On success, writes the new job ID to `job_id_out` (NUL-terminated, at
  * most `job_id_out_size - 1` bytes) and returns true. On failure, writes an

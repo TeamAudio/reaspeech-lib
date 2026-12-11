@@ -1,4 +1,5 @@
 use crate::common::WorkerContext;
+use crate::config;
 use crate::transcription::{self, AudioSource, Request};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -148,13 +149,23 @@ fn validate_options(
     translate: bool,
     beam_size: Option<usize>,
 ) -> Result<(), String> {
-    if !["small", "medium", "large-v3", "large-v3-turbo"].contains(&model_name) {
-        return Err("model must be small, medium, large-v3, or large-v3-turbo".into());
+    let is_whisper = config::WHISPER_MODELS.contains(&model_name);
+    let is_parakeet = config::is_parakeet_model(model_name);
+    if !is_whisper && !is_parakeet {
+        return Err(
+            "model must be small, medium, large-v3, large-v3-turbo, parakeet-tdt-0.6b-v2, or parakeet-tdt-0.6b-v3"
+                .into(),
+        );
     }
     if translate && model_name == "large-v3-turbo" {
         return Err(
             "large-v3-turbo is not trained for translation; use small, medium, or large-v3".into(),
         );
+    }
+    if translate && is_parakeet {
+        return Err(format!(
+            "{model_name} does not support translation; use small, medium, or large-v3"
+        ));
     }
     if beam_size.is_some_and(|size| !(1..=5).contains(&size)) {
         return Err("beamSize must be between 1 and 5".into());
@@ -692,6 +703,16 @@ mod tests {
             "large-v3-turbo is not trained for translation; use small, medium, or large-v3"
         );
         assert!(validate_options("large-v3", true, None).is_ok());
+    }
+
+    #[test]
+    fn parakeet_models_validate_and_reject_translation() {
+        for model in ["parakeet-tdt-0.6b-v2", "parakeet-tdt-0.6b-v3"] {
+            assert!(validate_options(model, false, None).is_ok());
+            assert!(validate_options(model, false, Some(3)).is_ok());
+            assert!(validate_options(model, true, None).is_err());
+        }
+        assert!(validate_options("unknown-model", false, None).is_err());
     }
 
     #[test]

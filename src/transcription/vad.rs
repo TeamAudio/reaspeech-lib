@@ -1,14 +1,26 @@
+use crate::common::Cancellation;
 use ndarray::{Array1, Array2, Array3};
 use ort::{inputs, session::Session, value::Tensor};
 use std::path::Path;
 use std::sync::OnceLock;
 
+const SAMPLE_RATE: usize = 16_000;
 const FRAME_SAMPLES: usize = 512;
 const CONTEXT_SAMPLES: usize = 64;
 const STATE_DIM: usize = 128;
+const VAD_THRESHOLD: f32 = 0.5;
+const MIN_SPEECH_SAMPLES: usize = SAMPLE_RATE / 4;
+const MIN_SILENCE_SAMPLES: usize = SAMPLE_RATE / 10;
+const SPEECH_PAD_SAMPLES: usize = SAMPLE_RATE * 30 / 1000;
 
-fn environment() -> Result<&'static ort::environment::Environment, String> {
-    // ort permits only one environment per process; reuse it across VAD jobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SpeechRegion {
+    pub start: usize,
+    pub end: usize,
+}
+
+pub(super) fn ort_environment() -> Result<&'static ort::environment::Environment, String> {
+    // ort permits only one environment per process; reuse it across VAD and ASR jobs.
     static ENVIRONMENT: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
     ENVIRONMENT
         .get_or_init(|| ort::init().build().map_err(|error| error.to_string()))
@@ -24,7 +36,7 @@ pub struct SileroVad {
 
 impl SileroVad {
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let session = Session::builder(environment()?)
+        let session = Session::builder(ort_environment()?)
             .map_err(|error| error.to_string())?
             .with_intra_threads(1)
             .map_err(|error| error.to_string())?
@@ -77,6 +89,89 @@ impl SileroVad {
             .copy_from_slice(&samples[FRAME_SAMPLES - CONTEXT_SAMPLES..]);
         Ok(probability.clamp(0.0, 1.0))
     }
+}
+
+pub(super) fn detect_speech(
+    pcm: &[f32],
+    vad_model: &Path,
+    max_window_samples: usize,
+    job_id: &str,
+    cancellation: &Cancellation,
+) -> Result<Vec<SpeechRegion>, String> {
+    let mut vad = SileroVad::from_file(vad_model)?;
+    let mut regions = Vec::new();
+    let mut speech_start = None;
+    let mut silence_start = None;
+    for (index, frame) in pcm.chunks(FRAME_SAMPLES).enumerate() {
+        if cancellation.is_cancelled(job_id) {
+            return Err("cancelled".into());
+        }
+        let mut padded = [0f32; FRAME_SAMPLES];
+        padded[..frame.len()].copy_from_slice(frame);
+        let probability = vad.process(&padded)?;
+        let position = index * FRAME_SAMPLES;
+        if probability >= VAD_THRESHOLD {
+            speech_start.get_or_insert(position);
+            silence_start = None;
+        } else if let Some(start) = speech_start {
+            let silence = *silence_start.get_or_insert(position);
+            if position.saturating_sub(silence) >= MIN_SILENCE_SAMPLES {
+                push_speech_region(&mut regions, start, silence, pcm.len());
+                speech_start = None;
+                silence_start = None;
+            }
+        }
+    }
+    if let Some(start) = speech_start {
+        push_speech_region(&mut regions, start, pcm.len(), pcm.len());
+    }
+    Ok(group_speech_regions(
+        merge_regions(regions),
+        max_window_samples,
+    ))
+}
+
+fn push_speech_region(regions: &mut Vec<SpeechRegion>, start: usize, end: usize, audio_len: usize) {
+    if end.saturating_sub(start) >= MIN_SPEECH_SAMPLES {
+        regions.push(SpeechRegion {
+            start: start.saturating_sub(SPEECH_PAD_SAMPLES),
+            end: (end + SPEECH_PAD_SAMPLES).min(audio_len),
+        });
+    }
+}
+
+fn merge_regions(regions: Vec<SpeechRegion>) -> Vec<SpeechRegion> {
+    let mut merged: Vec<SpeechRegion> = Vec::new();
+    for region in regions {
+        if let Some(previous) = merged.last_mut() {
+            if region.start <= previous.end {
+                previous.end = previous.end.max(region.end);
+                continue;
+            }
+        }
+        merged.push(region);
+    }
+    merged
+}
+
+/// Turn the short islands emitted by Silero into model-sized context windows.
+/// Gaps inside each window are intentionally kept so punctuation and sentence
+/// context remain available to the model.
+pub(super) fn group_speech_regions(
+    regions: Vec<SpeechRegion>,
+    max_window_samples: usize,
+) -> Vec<SpeechRegion> {
+    let mut grouped: Vec<SpeechRegion> = Vec::new();
+    for region in regions {
+        if let Some(window) = grouped.last_mut() {
+            if region.end.saturating_sub(window.start) <= max_window_samples {
+                window.end = region.end;
+                continue;
+            }
+        }
+        grouped.push(region);
+    }
+    grouped
 }
 
 #[cfg(test)]

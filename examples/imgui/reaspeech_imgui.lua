@@ -10,8 +10,23 @@ local script_dir = debug.getinfo(1, "S").source:match("^@(.+[\\/])")
 local json = dofile((script_dir or "") .. "json.lua")
 
 local TITLE = "ReaSpeech - Selected Media Items"
-local MODELS = {"small", "medium", "large-v3", "large-v3-turbo"}
-local TURBO_INDEX = 4
+local MODELS = {
+  "small",
+  "medium",
+  "large-v3",
+  "large-v3-turbo",
+  "parakeet-tdt-0.6b-v2",
+  "parakeet-tdt-0.6b-v3",
+}
+local TRANSCRIPTION_ONLY_MODELS = {
+  ["large-v3-turbo"] = true,
+  ["parakeet-tdt-0.6b-v2"] = true,
+  ["parakeet-tdt-0.6b-v3"] = true,
+}
+local PARAKEET_MODELS = {
+  ["parakeet-tdt-0.6b-v2"] = true,
+  ["parakeet-tdt-0.6b-v3"] = true,
+}
 local LANGUAGES = {
   "", "en", "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo",
   "br", "bs", "ca", "cs", "cy", "da", "de", "el", "es", "et", "eu", "fa",
@@ -212,24 +227,28 @@ local function seek_to_segment(result, segment)
 end
 
 local function render_options()
+  local selected_model = MODELS[state.model_index]
   reaper.ImGui_SetNextItemWidth(ctx, 180)
-  if reaper.ImGui_BeginCombo(ctx, "Model", MODELS[state.model_index]) then
+  if reaper.ImGui_BeginCombo(ctx, "Model", selected_model) then
     for index, model in ipairs(MODELS) do
       if reaper.ImGui_Selectable(ctx, model, index == state.model_index) then
         state.model_index = index
-        if index == TURBO_INDEX and state.translate then
+        selected_model = model
+        if TRANSCRIPTION_ONLY_MODELS[model] and state.translate then
           state.translate = false
-          state.status = "Translation disabled: large-v3-turbo only supports transcription."
+          state.status = ("Translation disabled: %s only supports transcription."):format(model)
         end
       end
     end
     reaper.ImGui_EndCombo(ctx)
   end
 
+  local parakeet_selected = PARAKEET_MODELS[selected_model] == true
+  if parakeet_selected then reaper.ImGui_BeginDisabled(ctx) end
   reaper.ImGui_SetNextItemWidth(ctx, 180)
-  local language_preview = state.language_index == 1
-      and "auto"
-      or LANGUAGES[state.language_index]
+  local language_preview = parakeet_selected
+      and (selected_model == "parakeet-tdt-0.6b-v2" and "en (fixed)" or "auto (25 langs)")
+      or (state.language_index == 1 and "auto" or LANGUAGES[state.language_index])
   if reaper.ImGui_BeginCombo(ctx, "Language", language_preview) then
     for index, language in ipairs(LANGUAGES) do
       local label = index == 1 and "auto" or language
@@ -239,19 +258,21 @@ local function render_options()
     end
     reaper.ImGui_EndCombo(ctx)
   end
+  if parakeet_selected then reaper.ImGui_EndDisabled(ctx) end
   local changed
-  local turbo_selected = state.model_index == TURBO_INDEX
-  if turbo_selected then reaper.ImGui_BeginDisabled(ctx) end
+  local translation_disabled = TRANSCRIPTION_ONLY_MODELS[selected_model] == true
+  if translation_disabled then reaper.ImGui_BeginDisabled(ctx) end
   changed, state.translate = reaper.ImGui_Checkbox(
     ctx,
     "Translate to English",
     state.translate
   )
-  if turbo_selected then reaper.ImGui_EndDisabled(ctx) end
+  if translation_disabled then reaper.ImGui_EndDisabled(ctx) end
   reaper.ImGui_SameLine(ctx)
   changed, state.vad = reaper.ImGui_Checkbox(ctx, "Voice activity detection", state.vad)
   reaper.ImGui_SameLine(ctx)
   changed, state.words = reaper.ImGui_Checkbox(ctx, "Word timestamps", state.words)
+  if parakeet_selected then reaper.ImGui_BeginDisabled(ctx) end
   reaper.ImGui_Text(ctx, "Hotwords")
   reaper.ImGui_SetNextItemWidth(ctx, -1)
   changed, state.hotwords = reaper.ImGui_InputText(
@@ -259,6 +280,7 @@ local function render_options()
     "##hotwords",
     state.hotwords
   )
+  if parakeet_selected then reaper.ImGui_EndDisabled(ctx) end
 end
 
 local function render_results()

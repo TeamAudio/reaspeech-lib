@@ -1,6 +1,6 @@
 use super::emit_stage;
-use super::models::ModelBundle;
-use super::vad::SileroVad;
+use super::models::WhisperBundle;
+use super::vad::{detect_speech, SpeechRegion};
 use crate::common::{Cancellation, WorkerContext};
 use byteorder::{ByteOrder, LittleEndian};
 use candle_core::{DType, Device, IndexOp, Shape, Tensor};
@@ -15,12 +15,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 
-const SAMPLE_RATE: usize = 16_000;
-const VAD_FRAME_SAMPLES: usize = 512;
-const VAD_THRESHOLD: f32 = 0.5;
-const MIN_SPEECH_SAMPLES: usize = SAMPLE_RATE / 4;
-const MIN_SILENCE_SAMPLES: usize = SAMPLE_RATE / 10;
-const SPEECH_PAD_SAMPLES: usize = SAMPLE_RATE * 30 / 1000;
+pub(super) const SAMPLE_RATE: usize = 16_000;
 const DEFAULT_BEAM_SIZE: usize = 1;
 
 // A start must already be acoustically plausible; continuation gets more help so
@@ -44,12 +39,6 @@ pub struct TranscriptWord {
     pub start_seconds: f32,
     pub end_seconds: f32,
     pub probability: f32,
-}
-
-#[derive(Clone, Copy)]
-struct SpeechRegion {
-    start: usize,
-    end: usize,
 }
 
 #[derive(Clone)]
@@ -158,7 +147,7 @@ impl SimpleBackend for CpuCastingSafetensors {
 pub fn transcribe<F, G>(
     job_id: &str,
     pcm: &[f32],
-    bundle: &ModelBundle,
+    bundle: &WhisperBundle,
     vad_model: Option<&Path>,
     language: Option<&str>,
     translate: bool,
@@ -214,7 +203,13 @@ where
     emit_stage(job_id, "Detecting Speech", 0);
     let vad_started = Instant::now();
     let regions = if let Some(vad_model) = vad_model {
-        detect_speech(pcm, vad_model, job_id, &context.cancellation)?
+        detect_speech(
+            pcm,
+            vad_model,
+            whisper::N_SAMPLES,
+            job_id,
+            &context.cancellation,
+        )?
     } else {
         vec![SpeechRegion {
             start: 0,
@@ -956,7 +951,7 @@ fn expand_beam(
         .collect())
 }
 
-fn probability_from_log_probs(log_probs: &[f64]) -> f32 {
+pub(super) fn probability_from_log_probs(log_probs: &[f64]) -> f32 {
     if log_probs.is_empty() {
         return 0.0;
     }
@@ -1164,81 +1159,6 @@ fn detect_language(
         })
 }
 
-fn detect_speech(
-    pcm: &[f32],
-    vad_model: &Path,
-    job_id: &str,
-    cancellation: &Cancellation,
-) -> Result<Vec<SpeechRegion>, String> {
-    let mut vad = SileroVad::from_file(vad_model)?;
-    let mut regions = Vec::new();
-    let mut speech_start = None;
-    let mut silence_start = None;
-    for (index, frame) in pcm.chunks(VAD_FRAME_SAMPLES).enumerate() {
-        ensure_not_cancelled(job_id, cancellation)?;
-        let mut padded = [0f32; VAD_FRAME_SAMPLES];
-        padded[..frame.len()].copy_from_slice(frame);
-        let probability = vad.process(&padded)?;
-        let position = index * VAD_FRAME_SAMPLES;
-        if probability >= VAD_THRESHOLD {
-            speech_start.get_or_insert(position);
-            silence_start = None;
-        } else if let Some(start) = speech_start {
-            let silence = *silence_start.get_or_insert(position);
-            if position.saturating_sub(silence) >= MIN_SILENCE_SAMPLES {
-                push_speech_region(&mut regions, start, silence, pcm.len());
-                speech_start = None;
-                silence_start = None;
-            }
-        }
-    }
-    if let Some(start) = speech_start {
-        push_speech_region(&mut regions, start, pcm.len(), pcm.len());
-    }
-    Ok(group_speech_regions(merge_regions(regions)))
-}
-
-fn push_speech_region(regions: &mut Vec<SpeechRegion>, start: usize, end: usize, audio_len: usize) {
-    if end.saturating_sub(start) >= MIN_SPEECH_SAMPLES {
-        regions.push(SpeechRegion {
-            start: start.saturating_sub(SPEECH_PAD_SAMPLES),
-            end: (end + SPEECH_PAD_SAMPLES).min(audio_len),
-        });
-    }
-}
-
-fn merge_regions(regions: Vec<SpeechRegion>) -> Vec<SpeechRegion> {
-    let mut merged: Vec<SpeechRegion> = Vec::new();
-    for region in regions {
-        if let Some(previous) = merged.last_mut() {
-            if region.start <= previous.end {
-                previous.end = previous.end.max(region.end);
-                continue;
-            }
-        }
-        merged.push(region);
-    }
-    merged
-}
-
-/// Turn the short islands emitted by Silero into Whisper-sized context windows.
-/// Whisper is a sequence model and produces poor results when individual words
-/// are decoded independently. Gaps inside each window are intentionally kept so
-/// punctuation and sentence context remain available to the model.
-fn group_speech_regions(regions: Vec<SpeechRegion>) -> Vec<SpeechRegion> {
-    let mut grouped: Vec<SpeechRegion> = Vec::new();
-    for region in regions {
-        if let Some(window) = grouped.last_mut() {
-            if region.end.saturating_sub(window.start) <= whisper::N_SAMPLES {
-                window.end = region.end;
-                continue;
-            }
-        }
-        grouped.push(region);
-    }
-    grouped
-}
-
 fn split_region(region: SpeechRegion) -> Vec<SpeechRegion> {
     let mut chunks = Vec::new();
     let mut start = region.start;
@@ -1273,7 +1193,7 @@ fn mel_tensor(
         .map_err(candle_error)
 }
 
-fn read_mel_filters(bundle: &ModelBundle, num_mel_bins: usize) -> Result<Vec<f32>, String> {
+fn read_mel_filters(bundle: &WhisperBundle, num_mel_bins: usize) -> Result<Vec<f32>, String> {
     let path = match num_mel_bins {
         80 => &bundle.mel_filters_80,
         128 => &bundle.mel_filters_128,
@@ -1320,7 +1240,7 @@ fn device_name(device: &Device) -> &'static str {
     }
 }
 
-fn log_job(job_id: &str, message: &str) {
+pub(super) fn log_job(job_id: &str, message: &str) {
     let line = format!("[transcription:{job_id}] {message}");
     eprintln!("{line}");
     if let Some(path) = std::env::var_os("REASPEECH_LOG_PATH") {
@@ -1330,7 +1250,7 @@ fn log_job(job_id: &str, message: &str) {
     }
 }
 
-fn profiling_enabled() -> bool {
+pub(super) fn profiling_enabled() -> bool {
     std::env::var_os("REASPEECH_PROFILE").is_some()
 }
 
@@ -1449,7 +1369,7 @@ fn hotword_bias_candidates(hotwords: &[Vec<u32>], sampled: &[u32]) -> Vec<(u32, 
         .collect()
 }
 
-fn ensure_not_cancelled(job_id: &str, cancellation: &Cancellation) -> Result<(), String> {
+pub(super) fn ensure_not_cancelled(job_id: &str, cancellation: &Cancellation) -> Result<(), String> {
     if cancellation.is_cancelled(job_id) {
         Err("cancelled".into())
     } else {
@@ -1457,7 +1377,7 @@ fn ensure_not_cancelled(job_id: &str, cancellation: &Cancellation) -> Result<(),
     }
 }
 
-fn samples_to_ms(samples: usize) -> i64 {
+pub(super) fn samples_to_ms(samples: usize) -> i64 {
     samples.saturating_mul(1000) as i64 / SAMPLE_RATE as i64
 }
 
@@ -1681,7 +1601,7 @@ mod tests {
             },
         ];
 
-        let grouped = group_speech_regions(regions);
+        let grouped = super::super::vad::group_speech_regions(regions, whisper::N_SAMPLES);
 
         assert_eq!(grouped.len(), 1);
         assert_eq!(grouped[0].start, 100);
@@ -1701,7 +1621,10 @@ mod tests {
             },
         ];
 
-        assert_eq!(group_speech_regions(regions).len(), 2);
+        assert_eq!(
+            super::super::vad::group_speech_regions(regions, whisper::N_SAMPLES).len(),
+            2
+        );
     }
 
     #[test]
@@ -1710,7 +1633,7 @@ mod tests {
         let directory = std::env::var_os("REASPEECH_TEST_MODEL_DIR")
             .map(std::path::PathBuf::from)
             .expect("set REASPEECH_TEST_MODEL_DIR to a downloaded Whisper model directory");
-        let bundle = ModelBundle {
+        let bundle = WhisperBundle {
             config: directory.join("config.json"),
             generation_config: directory.join("generation_config.json"),
             tokenizer: directory.join("tokenizer.json"),

@@ -4,11 +4,11 @@ use serde::{Deserialize, Serialize};
 mod audio;
 mod inference;
 mod models;
+mod parakeet;
 mod vad;
 
 use audio::decode_audio_16khz_mono;
-use inference::transcribe;
-use models::{ensure_model, ensure_vad_model, models_directory};
+use models::{ensure_model, ensure_vad_model, models_directory, ModelBundle};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -120,39 +120,51 @@ where
     ensure_not_cancelled(&request.job_id, context)?;
 
     let inference_started = Instant::now();
-    let result = transcribe(
-        &request.job_id,
-        audio,
-        &model,
-        vad_model.as_deref(),
-        request.language.as_deref(),
-        request.translate,
-        request.words,
-        request.hotwords.as_deref(),
-        request.beam_size,
-        context,
-        on_language,
-        |segment| {
-            on_segment(&Segment {
-                start_ms: segment.start_ms + range_start_ms,
-                end_ms: segment.end_ms + range_start_ms,
-                text: segment.text.clone(),
-                probability: segment.probability,
-                words: request.words.then(|| {
-                    segment
-                        .words
-                        .iter()
-                        .map(|word| Word {
-                            word: word.word.clone(),
-                            start: word.start_seconds + range_start_ms as f32 / 1000.0,
-                            end: word.end_seconds + range_start_ms as f32 / 1000.0,
-                            probability: word.probability,
-                        })
-                        .collect()
-                }),
-            });
-        },
-    );
+    let emit_segment = |segment: &inference::TranscriptSegment| {
+        on_segment(&Segment {
+            start_ms: segment.start_ms + range_start_ms,
+            end_ms: segment.end_ms + range_start_ms,
+            text: segment.text.clone(),
+            probability: segment.probability,
+            words: request.words.then(|| {
+                segment
+                    .words
+                    .iter()
+                    .map(|word| Word {
+                        word: word.word.clone(),
+                        start: word.start_seconds + range_start_ms as f32 / 1000.0,
+                        end: word.end_seconds + range_start_ms as f32 / 1000.0,
+                        probability: word.probability,
+                    })
+                    .collect()
+            }),
+        });
+    };
+    let result = match &model {
+        ModelBundle::Whisper(whisper) => inference::transcribe(
+            &request.job_id,
+            audio,
+            whisper,
+            vad_model.as_deref(),
+            request.language.as_deref(),
+            request.translate,
+            request.words,
+            request.hotwords.as_deref(),
+            request.beam_size,
+            context,
+            on_language,
+            emit_segment,
+        ),
+        ModelBundle::Parakeet(parakeet) => parakeet::transcribe(
+            &request.job_id,
+            audio,
+            parakeet,
+            vad_model.as_deref(),
+            request.words,
+            context,
+            emit_segment,
+        ),
+    };
     inference::profile_job(
         &request.job_id,
         profiling,

@@ -1,6 +1,6 @@
 # ReaSpeech Lib
 
-ReaSpeech Lib is a Whisper transcription engine written in Rust. It is
+ReaSpeech Lib is a Whisper and Parakeet speech transcription engine written in Rust. It is
 available as a REAPER extension exposing a Lua/ReaScript API, as a native
 Rust library, and as a C library that can be embedded in other applications.
 
@@ -84,13 +84,16 @@ if not ok then
 end
 ```
 
-`model` is `small`, `medium`, `large-v3`, or `large-v3-turbo`.
-`large-v3-turbo` is transcription-only; select `small`, `medium`, or `large-v3`
-when `translate` is enabled. `Poll` returns one queued
+`model` is `small`, `medium`, `large-v3`, `large-v3-turbo`,
+`parakeet-tdt-0.6b-v2` (English), or `parakeet-tdt-0.6b-v3` (25 European
+languages). `large-v3-turbo` and the Parakeet models are transcription-only;
+select `small`, `medium`, or `large-v3` when `translate` is enabled. For
+Parakeet models, `language`, `beamSize`, and `hotwords` are ignored (Parakeet
+uses greedy TDT decoding and does not emit `language` events). `Poll` returns one queued
 event at a time and returns `""` when no event is ready. Event types are
 `started`, `progress`, `language`, `segment`, `completed`, `cancelled`, and
-`error`. When automatic language detection is requested and speech is found,
-the detected language is emitted before the first segment:
+`error`. When automatic language detection is requested with a Whisper model
+and speech is found, the detected language is emitted before the first segment:
 
 ```json
 {"type":"language","jobId":"reaspeech-1","language":"en"}
@@ -256,7 +259,8 @@ Hardware-accelerated builds are available with
 `cargo build --release --features metal` on macOS. The project carries a small
 patch to Candle's Metal kernels that omits unused BF16 GEMV variants on older
 Metal language targets, allowing the F32 Whisper implementation to use Metal
-on M1 and later Macs.
+on M1 and later Macs. Parakeet models run through ONNX Runtime using FP32
+weights on GPU builds (`cuda` or `metal`) and INT8 weights on CPU builds.
 
 ## Performance profiling
 

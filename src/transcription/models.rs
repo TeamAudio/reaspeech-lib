@@ -9,7 +9,12 @@ use std::time::Duration;
 
 static NEXT_PARTIAL_ID: AtomicU64 = AtomicU64::new(0);
 
-pub struct ModelBundle {
+pub enum ModelBundle {
+    Whisper(WhisperBundle),
+    Parakeet(ParakeetBundle),
+}
+
+pub struct WhisperBundle {
     pub config: PathBuf,
     pub generation_config: PathBuf,
     pub tokenizer: PathBuf,
@@ -18,16 +23,35 @@ pub struct ModelBundle {
     pub mel_filters_128: PathBuf,
 }
 
+pub struct ParakeetBundle {
+    pub config: PathBuf,
+    pub vocab: PathBuf,
+    pub preprocessor: PathBuf,
+    pub encoder: PathBuf,
+    pub decoder_joint: PathBuf,
+}
+
 pub fn ensure_model(
     job_id: &str,
     model_name: &str,
     models_dir: &Path,
     context: &WorkerContext,
 ) -> Result<ModelBundle, String> {
-    if !config::WHISPER_MODELS.contains(&model_name) {
-        return Err("Unknown Whisper model".into());
+    if config::WHISPER_MODELS.contains(&model_name) {
+        ensure_whisper_model(job_id, model_name, models_dir, context).map(ModelBundle::Whisper)
+    } else if config::is_parakeet_model(model_name) {
+        ensure_parakeet_model(job_id, model_name, models_dir, context).map(ModelBundle::Parakeet)
+    } else {
+        Err(format!("Unknown model: {model_name}"))
     }
+}
 
+fn ensure_whisper_model(
+    job_id: &str,
+    model_name: &str,
+    models_dir: &Path,
+    context: &WorkerContext,
+) -> Result<WhisperBundle, String> {
     let directory = models_dir.join(format!("candle-whisper-{model_name}"));
     fs::create_dir_all(&directory)
         .map_err(|error| format!("Could not create model directory: {error}"))?;
@@ -58,13 +82,66 @@ pub fn ensure_model(
         config::MEL_FILTERS_128_URL,
         "128-bin mel filters",
     )?;
-    Ok(ModelBundle {
+    Ok(WhisperBundle {
         config,
         generation_config,
         tokenizer,
         weights,
         mel_filters_80,
         mel_filters_128,
+    })
+}
+
+pub(super) fn parakeet_weight_filenames(use_fp32: bool) -> (&'static str, Option<&'static str>, &'static str) {
+    if use_fp32 {
+        (
+            "encoder-model.onnx",
+            Some("encoder-model.onnx.data"),
+            "decoder_joint-model.onnx",
+        )
+    } else {
+        (
+            "encoder-model.int8.onnx",
+            None,
+            "decoder_joint-model.int8.onnx",
+        )
+    }
+}
+
+fn ensure_parakeet_model(
+    job_id: &str,
+    model_name: &str,
+    models_dir: &Path,
+    context: &WorkerContext,
+) -> Result<ParakeetBundle, String> {
+    let directory = models_dir.join(model_name);
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("Could not create model directory: {error}"))?;
+    let fetch = |filename: &str, description: &str| {
+        ensure_download(
+            job_id,
+            context,
+            directory.join(filename),
+            &config::parakeet_model_url(model_name, filename),
+            description,
+        )
+    };
+    let config = fetch("config.json", "model configuration")?;
+    let vocab = fetch("vocab.txt", "vocabulary")?;
+    let preprocessor = fetch("nemo128.onnx", "audio preprocessor")?;
+    let (encoder_file, encoder_data_file, decoder_joint_file) =
+        parakeet_weight_filenames(config::PARAKEET_USE_FP32);
+    if let Some(filename) = encoder_data_file {
+        fetch(filename, "encoder weights")?;
+    }
+    let encoder = fetch(encoder_file, "encoder model")?;
+    let decoder_joint = fetch(decoder_joint_file, "decoder model")?;
+    Ok(ParakeetBundle {
+        config,
+        vocab,
+        preprocessor,
+        encoder,
+        decoder_joint,
     })
 }
 
@@ -244,7 +321,10 @@ fn download_progress_message(description: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_partial, download_progress_message, finish_download, lock_destination};
+    use super::{
+        create_partial, download_progress_message, finish_download, lock_destination,
+        parakeet_weight_filenames,
+    };
     use std::fs;
     use std::io::Write;
     use std::sync::mpsc;
@@ -255,6 +335,26 @@ mod tests {
         assert_eq!(
             download_progress_message("model weights"),
             "Downloading model weights"
+        );
+    }
+
+    #[test]
+    fn selects_parakeet_weights_by_precision() {
+        assert_eq!(
+            parakeet_weight_filenames(false),
+            (
+                "encoder-model.int8.onnx",
+                None,
+                "decoder_joint-model.int8.onnx"
+            )
+        );
+        assert_eq!(
+            parakeet_weight_filenames(true),
+            (
+                "encoder-model.onnx",
+                Some("encoder-model.onnx.data"),
+                "decoder_joint-model.onnx"
+            )
         );
     }
 

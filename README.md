@@ -51,7 +51,7 @@ For named options and future extensibility, use `ReaSpeech_StartEx`. Its
 | `modelsPath` | String | No | `MODELS_PATH` or the host's default models directory |
 | `language` | String | No | Automatic language detection |
 | `translate` | Boolean | No | `false` |
-| `vad` | Boolean | No | `false` |
+| `vad` (requires the `vad` feature when enabled) | Boolean | No | `false` |
 | `words` | Boolean | No | `false` |
 | `hotwords` | String | No | No hotwords |
 | `beamSize` | Integer | No | `1` |
@@ -166,9 +166,11 @@ can set `default-features = false` on the `reaspeech` dependency and add
 
 With VAD off (the default for every job), ReaSpeech transcribes the requested
 audio range directly. To use speech regions from your application's VAD,
-submit one job per region using `startMs` and `endMs`, or pass the region's PCM
-samples directly. If a build without the `vad` feature receives a request with
-VAD enabled, the start call returns an error.
+submit jobs with `startMs` and `endMs`, or pass the PCM samples directly.
+Group nearby speech regions into larger windows to reduce overhead. Each
+job loads the Whisper weights, and file-input jobs also decode the input.
+If a build without the `vad` feature receives a request with VAD enabled,
+the start call returns an error.
 
 This produces a `cdylib` (`libreaspeech.so`/`.dylib`/`reaspeech.dll`) and a
 `staticlib` (`libreaspeech.a`/`reaspeech.lib`) alongside the usual `rlib`.

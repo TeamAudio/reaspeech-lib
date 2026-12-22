@@ -1,5 +1,6 @@
 use super::emit_stage;
 use super::models::ModelBundle;
+#[cfg(feature = "vad")]
 use super::vad::SileroVad;
 use crate::common::{Cancellation, WorkerContext};
 use byteorder::{ByteOrder, LittleEndian};
@@ -16,10 +17,15 @@ use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 
 const SAMPLE_RATE: usize = 16_000;
+#[cfg(feature = "vad")]
 const VAD_FRAME_SAMPLES: usize = 512;
+#[cfg(feature = "vad")]
 const VAD_THRESHOLD: f32 = 0.5;
+#[cfg(feature = "vad")]
 const MIN_SPEECH_SAMPLES: usize = SAMPLE_RATE / 4;
+#[cfg(feature = "vad")]
 const MIN_SILENCE_SAMPLES: usize = SAMPLE_RATE / 10;
+#[cfg(feature = "vad")]
 const SPEECH_PAD_SAMPLES: usize = SAMPLE_RATE * 30 / 1000;
 const DEFAULT_BEAM_SIZE: usize = 1;
 
@@ -159,7 +165,7 @@ pub fn transcribe<F, G>(
     job_id: &str,
     pcm: &[f32],
     bundle: &ModelBundle,
-    vad_model: Option<&Path>,
+    #[cfg(feature = "vad")] vad_model: Option<&Path>,
     language: Option<&str>,
     translate: bool,
     words: bool,
@@ -211,25 +217,32 @@ where
     let mel_filters = read_mel_filters(bundle, config.num_mel_bins)?;
     ensure_not_cancelled(job_id, &context.cancellation)?;
 
-    emit_stage(job_id, "Detecting Speech", 0);
-    let vad_started = Instant::now();
-    let regions = if let Some(vad_model) = vad_model {
-        detect_speech(pcm, vad_model, job_id, &context.cancellation)?
-    } else {
+    let full_range = || {
         vec![SpeechRegion {
             start: 0,
             end: pcm.len(),
         }]
     };
-    log_job(
-        job_id,
-        &format!(
-            "VAD selected {} region(s) after {:.2?}",
-            regions.len(),
-            started.elapsed()
-        ),
-    );
-    profile_job(job_id, profiling, "vad", vad_started.elapsed());
+    #[cfg(feature = "vad")]
+    let regions = if let Some(vad_model) = vad_model {
+        emit_stage(job_id, "Detecting Speech", 0);
+        let vad_started = Instant::now();
+        let regions = detect_speech(pcm, vad_model, job_id, &context.cancellation)?;
+        log_job(
+            job_id,
+            &format!(
+                "VAD selected {} region(s) after {:.2?}",
+                regions.len(),
+                started.elapsed()
+            ),
+        );
+        profile_job(job_id, profiling, "vad", vad_started.elapsed());
+        regions
+    } else {
+        full_range()
+    };
+    #[cfg(not(feature = "vad"))]
+    let regions = full_range();
     if regions.is_empty() {
         return Ok(());
     }
@@ -1164,6 +1177,7 @@ fn detect_language(
         })
 }
 
+#[cfg(feature = "vad")]
 fn detect_speech(
     pcm: &[f32],
     vad_model: &Path,
@@ -1198,6 +1212,7 @@ fn detect_speech(
     Ok(group_speech_regions(merge_regions(regions)))
 }
 
+#[cfg(feature = "vad")]
 fn push_speech_region(regions: &mut Vec<SpeechRegion>, start: usize, end: usize, audio_len: usize) {
     if end.saturating_sub(start) >= MIN_SPEECH_SAMPLES {
         regions.push(SpeechRegion {
@@ -1207,6 +1222,7 @@ fn push_speech_region(regions: &mut Vec<SpeechRegion>, start: usize, end: usize,
     }
 }
 
+#[cfg(feature = "vad")]
 fn merge_regions(regions: Vec<SpeechRegion>) -> Vec<SpeechRegion> {
     let mut merged: Vec<SpeechRegion> = Vec::new();
     for region in regions {
@@ -1225,6 +1241,7 @@ fn merge_regions(regions: Vec<SpeechRegion>) -> Vec<SpeechRegion> {
 /// Whisper is a sequence model and produces poor results when individual words
 /// are decoded independently. Gaps inside each window are intentionally kept so
 /// punctuation and sentence context remain available to the model.
+#[cfg(feature = "vad")]
 fn group_speech_regions(regions: Vec<SpeechRegion>) -> Vec<SpeechRegion> {
     let mut grouped: Vec<SpeechRegion> = Vec::new();
     for region in regions {
@@ -1664,6 +1681,7 @@ mod tests {
         assert!(candidates.iter().any(|(token, _, _)| *token == 20));
     }
 
+    #[cfg(feature = "vad")]
     #[test]
     fn groups_short_vad_islands_into_one_context_window() {
         let regions = vec![
@@ -1688,6 +1706,7 @@ mod tests {
         assert_eq!(grouped[0].end, 12_000);
     }
 
+    #[cfg(feature = "vad")]
     #[test]
     fn starts_a_new_context_window_past_thirty_seconds() {
         let regions = vec![
@@ -1728,6 +1747,7 @@ mod tests {
             .unwrap(),
             Err(_) => vec![0.0; SAMPLE_RATE],
         };
+        #[cfg(feature = "vad")]
         let vad_model = std::env::var_os("REASPEECH_TEST_VAD_MODEL").map(std::path::PathBuf::from);
 
         let mut segments = Vec::new();
@@ -1735,6 +1755,7 @@ mod tests {
             "metal-smoke-test",
             &pcm,
             &bundle,
+            #[cfg(feature = "vad")]
             vad_model.as_deref(),
             Some("en"),
             false,

@@ -182,6 +182,10 @@ fn start_job(audio_path: &str, options: JobOptions) -> Result<String, String> {
 
 fn start_source(source: AudioSource, options: JobOptions) -> Result<String, String> {
     validate_options(&options.model, options.translate, options.beam_size)?;
+    #[cfg(not(feature = "vad"))]
+    if options.vad {
+        return Err("VAD was requested, but this build lacks the `vad` Cargo feature".into());
+    }
     if options.start_ms.is_some_and(|value| value < 0)
         || options.end_ms.is_some_and(|value| value < 0)
         || matches!((options.start_ms, options.end_ms), (Some(start), Some(end)) if end <= start)
@@ -211,6 +215,7 @@ fn start_source(source: AudioSource, options: JobOptions) -> Result<String, Stri
         models_path: options.models_path,
         language: options.language.filter(|value| !value.is_empty()),
         translate: options.translate,
+        #[cfg(feature = "vad")]
         vad: options.vad,
         words: options.words,
         hotwords: options.hotwords.filter(|value| !value.trim().is_empty()),
@@ -769,6 +774,30 @@ mod tests {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+
+    #[cfg(not(feature = "vad"))]
+    #[test]
+    fn c_memory_input_rejects_vad_when_unavailable() {
+        let samples = [0.0];
+        let options = CString::new(r#"{"model":"small","vad":true}"#).unwrap();
+        let mut output = [0; 128];
+        let ok = unsafe {
+            reaspeech_start_from_memory(
+                samples.as_ptr(),
+                samples.len(),
+                16_000,
+                1,
+                options.as_ptr(),
+                output.as_mut_ptr(),
+                output.len() as c_int,
+            )
+        };
+        assert!(!ok);
+        assert_eq!(
+            unsafe { CStr::from_ptr(output.as_ptr()) }.to_str().unwrap(),
+            "VAD was requested, but this build lacks the `vad` Cargo feature"
+        );
+    }
 
     #[test]
     fn rejects_invalid_pcm_without_starting_a_worker() {

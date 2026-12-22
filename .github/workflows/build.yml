@@ -55,6 +55,14 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Test without default features
+        if: runner.os == 'Linux'
+        run: cargo test --locked --no-default-features
+
+      - name: Check with VAD only
+        if: runner.os == 'Linux'
+        run: cargo check --locked --no-default-features --features vad
+
       - name: Build
         run: cargo build --release --locked
 

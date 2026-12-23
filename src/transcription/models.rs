@@ -1,10 +1,12 @@
 use super::emit_stage;
 use crate::common::WorkerContext;
 use crate::config;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::future::Future;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 static NEXT_PARTIAL_ID: AtomicU64 = AtomicU64::new(0);
@@ -100,13 +102,16 @@ fn ensure_download(
     url: &str,
     description: &str,
 ) -> Result<PathBuf, String> {
+    if context.cancellation.is_cancelled(job_id) {
+        return Err("cancelled".into());
+    }
     let progress_message = download_progress_message(description);
     if destination.is_file() {
         emit_stage(job_id, &progress_message, 100);
         return Ok(destination);
     }
 
-    let _lock = lock_destination(&destination)?;
+    let _lock = lock_destination(&destination, job_id, context)?;
     if destination.is_file() {
         emit_stage(job_id, &progress_message, 100);
         return Ok(destination);
@@ -119,12 +124,17 @@ fn ensure_download(
         return Err(error);
     }
 
-    finish_download(&partial, &destination)?;
+    finish_download(&partial, &destination, job_id, context)?;
     emit_stage(job_id, &progress_message, 100);
     Ok(destination)
 }
 
-fn lock_destination(destination: &Path) -> Result<File, String> {
+fn lock_destination(
+    destination: &Path,
+    job_id: &str,
+    context: &WorkerContext,
+) -> Result<File, String> {
+    const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
     let mut lock_name = destination.as_os_str().to_os_string();
     lock_name.push(".lock");
     let lock_file = OpenOptions::new()
@@ -133,10 +143,22 @@ fn lock_destination(destination: &Path) -> Result<File, String> {
         .create(true)
         .open(PathBuf::from(lock_name))
         .map_err(|error| format!("Could not open model download lock: {error}"))?;
-    lock_file
-        .lock()
-        .map_err(|error| format!("Could not lock model download: {error}"))?;
-    Ok(lock_file)
+    loop {
+        if context.cancellation.is_cancelled(job_id) {
+            return Err("cancelled".into());
+        }
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(lock_file),
+            Err(TryLockError::WouldBlock) => {
+                if context.cancellation.wait_timeout(job_id, LOCK_POLL_INTERVAL) {
+                    return Err("cancelled".into());
+                }
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(format!("Could not lock model download: {error}"));
+            }
+        }
+    }
 }
 
 fn create_partial(destination: &Path) -> Result<(PathBuf, File), String> {
@@ -155,7 +177,12 @@ fn create_partial(destination: &Path) -> Result<(PathBuf, File), String> {
     }
 }
 
-fn finish_download(partial: &Path, destination: &Path) -> Result<(), String> {
+fn finish_download(
+    partial: &Path,
+    destination: &Path,
+    job_id: &str,
+    context: &WorkerContext,
+) -> Result<(), String> {
     if destination.is_file() {
         let _ = fs::remove_file(partial);
         return Ok(());
@@ -169,7 +196,13 @@ fn finish_download(partial: &Path, destination: &Path) -> Result<(), String> {
                     && matches!(error.raw_os_error(), Some(32 | 33))
                     && attempt < RETRIES =>
             {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                if context
+                    .cancellation
+                    .wait_timeout(job_id, Duration::from_secs(1))
+                {
+                    let _ = fs::remove_file(partial);
+                    return Err("cancelled".into());
+                }
             }
             Err(error) => {
                 return Err(format!(
@@ -181,6 +214,36 @@ fn finish_download(partial: &Path, destination: &Path) -> Result<(), String> {
     }
     unreachable!("the final rename attempt always returns")
 }
+
+async fn run_cancellable<T, F>(
+    job_id: &str,
+    context: &WorkerContext,
+    future: F,
+) -> Result<T, String>
+where
+    F: Future<Output = T>,
+{
+    const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+    let mut future = std::pin::pin!(future);
+    let mut sleep = std::pin::pin!(tokio::time::sleep(CANCEL_POLL_INTERVAL));
+
+    std::future::poll_fn(|cx| {
+        if context.cancellation.is_cancelled(job_id) {
+            return Poll::Ready(Err("cancelled".into()));
+        }
+        if let Poll::Ready(value) = future.as_mut().poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        while sleep.as_mut().poll(cx).is_ready() {
+            sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + CANCEL_POLL_INTERVAL);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 fn download_to_partial(
     job_id: &str,
     context: &WorkerContext,
@@ -188,55 +251,63 @@ fn download_to_partial(
     description: &str,
     mut output: File,
 ) -> Result<(), String> {
-    // Large Whisper weights can take hours on slow connections. Keep a finite
-    // deadline so a stalled transfer does not wait forever.
+    // Large Whisper weights can take hours on slow connections. Keep both a
+    // finite total deadline and a per-read inactivity timeout so stalled
+    // transfers fail promptly without aborting active slow downloads.
     const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-    let mut response = reqwest::blocking::Client::builder()
-        .user_agent("ReaSpeech/0.1")
-        .timeout(DOWNLOAD_TIMEOUT)
-        .connect_timeout(CONNECT_TIMEOUT)
+    const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
         .build()
-        .map_err(|error| error.to_string())?
-        .get(url)
-        .send()
-        .map_err(|error| format!("{description} download failed: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("{description} download failed: {error}"))?;
-    let total = response.content_length().unwrap_or(0);
-    let mut downloaded = 0_u64;
-    let mut last_reported_percent = None;
-    let mut buffer = vec![0_u8; 256 * 1024];
-    let progress_message = download_progress_message(description);
+        .map_err(|error| format!("Could not initialize download runtime: {error}"))?;
 
-    loop {
-        if context.cancellation.is_cancelled(job_id) {
-            return Err("cancelled".into());
-        }
-        let count = response
-            .read(&mut buffer)
+    runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .user_agent("ReaSpeech/0.1")
+            .timeout(DOWNLOAD_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = run_cancellable(job_id, context, client.get(url).send())
+            .await?
             .map_err(|error| format!("{description} download failed: {error}"))?;
-        if count == 0 {
-            break;
-        }
-        output
-            .write_all(&buffer[..count])
-            .map_err(|error| format!("Could not save model: {error}"))?;
-        downloaded += count as u64;
-        let percent = if total == 0 {
-            0
-        } else {
-            downloaded.saturating_mul(100) / total
-        };
-        if percent < 100 && last_reported_percent != Some(percent) {
-            emit_stage(job_id, &progress_message, percent);
-            last_reported_percent = Some(percent);
-        }
-    }
+        let mut response = response
+            .error_for_status()
+            .map_err(|error| format!("{description} download failed: {error}"))?;
+        let total = response.content_length().unwrap_or(0);
+        let mut downloaded = 0_u64;
+        let mut last_reported_percent = None;
+        let progress_message = download_progress_message(description);
 
-    output
-        .flush()
-        .map_err(|error| format!("Could not save model: {error}"))
+        loop {
+            let Some(chunk) = run_cancellable(job_id, context, response.chunk())
+                .await?
+                .map_err(|error| format!("{description} download failed: {error}"))?
+            else {
+                break;
+            };
+            output
+                .write_all(&chunk)
+                .map_err(|error| format!("Could not save model: {error}"))?;
+            downloaded += chunk.len() as u64;
+            let percent = if total == 0 {
+                0
+            } else {
+                downloaded.saturating_mul(100) / total
+            };
+            if percent < 100 && last_reported_percent != Some(percent) {
+                emit_stage(job_id, &progress_message, percent);
+                last_reported_percent = Some(percent);
+            }
+        }
+
+        output
+            .flush()
+            .map_err(|error| format!("Could not save model: {error}"))
+    })
 }
 
 fn download_progress_message(description: &str) -> String {
@@ -245,9 +316,14 @@ fn download_progress_message(description: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_partial, download_progress_message, finish_download, lock_destination};
+    use super::{
+        create_partial, download_progress_message, download_to_partial, finish_download,
+        lock_destination,
+    };
+    use crate::common::WorkerContext;
     use std::fs;
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::sync::mpsc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -276,9 +352,10 @@ mod tests {
         drop(first);
         drop(second);
 
-        let lock = lock_destination(&destination).unwrap();
-        finish_download(&first_path, &destination).unwrap();
-        finish_download(&second_path, &destination).unwrap();
+        let context = WorkerContext::default();
+        let lock = lock_destination(&destination, "job-1", &context).unwrap();
+        finish_download(&first_path, &destination, "job-1", &context).unwrap();
+        finish_download(&second_path, &destination, "job-1", &context).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"complete first model");
         assert!(!first_path.exists());
         assert!(!second_path.exists());
@@ -295,12 +372,14 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("reaspeech-lock-{unique}"));
         fs::create_dir(&directory).unwrap();
         let destination = directory.join("model.safetensors");
-        let first = lock_destination(&destination).unwrap();
+        let context = WorkerContext::default();
+        let first = lock_destination(&destination, "job-1", &context).unwrap();
         let (started_sender, started_receiver) = mpsc::channel();
         let (acquired_sender, acquired_receiver) = mpsc::channel();
+        let contender_context = context.clone();
         let contender = std::thread::spawn(move || {
             started_sender.send(()).unwrap();
-            let _second = lock_destination(&destination).unwrap();
+            let _second = lock_destination(&destination, "job-2", &contender_context).unwrap();
             acquired_sender.send(()).unwrap();
         });
         started_receiver.recv().unwrap();
@@ -314,10 +393,149 @@ mod tests {
         contender.join().unwrap();
         fs::remove_dir_all(directory).unwrap();
     }
+
+    #[test]
+    fn cancellation_interrupts_destination_lock_wait() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("reaspeech-lock-cancel-{unique}"));
+        fs::create_dir(&directory).unwrap();
+        let destination = directory.join("model.safetensors");
+        let context = WorkerContext::default();
+        let first = lock_destination(&destination, "holder", &context).unwrap();
+
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (done_sender, done_receiver) = mpsc::channel();
+        let waiter_context = context.clone();
+        let waiter_destination = destination.clone();
+        let waiter = std::thread::spawn(move || {
+            started_sender.send(()).unwrap();
+            let result = lock_destination(&waiter_destination, "waiter", &waiter_context);
+            done_sender.send(result.map(|_| ())).unwrap();
+        });
+
+        started_receiver.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        context.cancellation.cancel("waiter");
+        let result = done_receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result, Err("cancelled".into()));
+
+        waiter.join().unwrap();
+        drop(first);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancellation_interrupts_stalled_download_headers() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("reaspeech-dl-header-cancel-{unique}"));
+        fs::create_dir(&directory).unwrap();
+        let destination = directory.join("model.safetensors");
+        let (partial, output) = create_partial(&destination).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0_u8; 512];
+            let _ = stream.read(&mut req_buf);
+            accepted_tx.send(()).unwrap();
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let context = WorkerContext::default();
+        let worker_context = context.clone();
+        let url = format!("http://{addr}/model.safetensors");
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = download_to_partial(
+                "dl-header-job",
+                &worker_context,
+                &url,
+                "model weights",
+                output,
+            );
+            done_tx.send(result).unwrap();
+        });
+
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        context.cancellation.cancel("dl-header-job");
+        let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result, Err("cancelled".into()));
+
+        let _ = stop_tx.send(());
+        worker.join().unwrap();
+        server.join().unwrap();
+        let _ = fs::remove_file(partial);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancellation_interrupts_stalled_download_body() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("reaspeech-dl-body-cancel-{unique}"));
+        fs::create_dir(&directory).unwrap();
+        let destination = directory.join("model.safetensors");
+        let (partial, output) = create_partial(&destination).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0_u8; 512];
+            let _ = stream.read(&mut req_buf);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nhello")
+                .unwrap();
+            stream.flush().unwrap();
+            sent_tx.send(()).unwrap();
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let context = WorkerContext::default();
+        let worker_context = context.clone();
+        let url = format!("http://{addr}/model.safetensors");
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = download_to_partial(
+                "dl-body-job",
+                &worker_context,
+                &url,
+                "model weights",
+                output,
+            );
+            done_tx.send(result).unwrap();
+        });
+
+        sent_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        context.cancellation.cancel("dl-body-job");
+        let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result, Err("cancelled".into()));
+
+        let _ = stop_tx.send(());
+        worker.join().unwrap();
+        server.join().unwrap();
+        let _ = fs::remove_file(partial);
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
 #[cfg(all(test, windows))]
 mod finalize_tests {
     use super::finish_download;
+    use crate::common::WorkerContext;
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
@@ -348,7 +566,8 @@ mod finalize_tests {
             drop(blocker);
         });
 
-        finish_download(&partial, &destination).unwrap();
+        let context = WorkerContext::default();
+        finish_download(&partial, &destination, "job-1", &context).unwrap();
         release.join().unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"model weights");
         fs::remove_file(destination).unwrap();

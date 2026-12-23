@@ -244,6 +244,20 @@ where
     .await
 }
 
+fn run_in_download_runtime<T, F>(make_future: impl FnOnce() -> F) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Could not initialize download runtime: {error}"))?;
+
+    let result = runtime.block_on(async { make_future().await });
+    runtime.shutdown_background();
+    result
+}
+
 fn download_to_partial(
     job_id: &str,
     context: &WorkerContext,
@@ -258,12 +272,7 @@ fn download_to_partial(
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
     const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("Could not initialize download runtime: {error}"))?;
-
-    runtime.block_on(async {
+    run_in_download_runtime(|| async {
         let client = reqwest::Client::builder()
             .user_agent("ReaSpeech/0.1")
             .timeout(DOWNLOAD_TIMEOUT)
@@ -318,7 +327,7 @@ fn download_progress_message(description: &str) -> String {
 mod tests {
     use super::{
         create_partial, download_progress_message, download_to_partial, finish_download,
-        lock_destination,
+        lock_destination, run_cancellable, run_in_download_runtime,
     };
     use crate::common::WorkerContext;
     use std::fs;
@@ -530,6 +539,37 @@ mod tests {
         server.join().unwrap();
         let _ = fs::remove_file(partial);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancellation_does_not_wait_for_stalled_blocking_tasks() {
+        let context = WorkerContext::default();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker_context = context.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let worker = std::thread::spawn(move || {
+            let result = run_in_download_runtime(|| async {
+                run_cancellable("blocking-job", &worker_context, async {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    })
+                    .await;
+                })
+                .await
+            });
+            done_tx.send(result).unwrap();
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        context.cancellation.cancel("blocking-job");
+        let result = done_rx.recv_timeout(Duration::from_millis(500)).unwrap();
+        assert_eq!(result, Err("cancelled".into()));
+
+        let _ = release_tx.send(());
+        worker.join().unwrap();
     }
 }
 #[cfg(all(test, windows))]

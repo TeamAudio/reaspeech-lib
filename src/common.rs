@@ -30,12 +30,9 @@ impl Cancellation {
             .cancelled
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.contains(job_id) {
-            return true;
-        }
         let (guard, _) = self
             .notify
-            .wait_timeout(guard, timeout)
+            .wait_timeout_while(guard, timeout, |cancelled| !cancelled.contains(job_id))
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.contains(job_id)
     }
@@ -63,4 +60,36 @@ pub fn emit_progress(job_id: &str, message: &str, completed: u64, total: u64) {
             message: message.to_owned(),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cancellation;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn wait_timeout_ignores_unrelated_cancellations() {
+        let cancellation = Cancellation::default();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter_cancellation = cancellation.clone();
+
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let cancelled = waiter_cancellation.wait_timeout("job-a", Duration::from_secs(2));
+            done_tx.send(cancelled).unwrap();
+        });
+
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        cancellation.cancel("job-b");
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        cancellation.cancel("job-a");
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+        waiter.join().unwrap();
+
+        assert!(!cancellation.wait_timeout("job-c", Duration::from_millis(20)));
+    }
 }

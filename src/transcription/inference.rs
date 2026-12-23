@@ -248,15 +248,19 @@ where
     }
 
     let setup_started = Instant::now();
-    let first_mel = mel_tensor(
-        &config,
-        &mel_filters,
-        &pcm[regions[0].start..regions[0].end],
-        &device,
-    )?;
     let language_token = match language {
         Some(code) => Some(token_id(&tokenizer, &format!("<|{code}|>"))?),
         None => {
+            let first_end = regions[0]
+                .start
+                .saturating_add(whisper::N_SAMPLES)
+                .min(regions[0].end);
+            let first_mel = mel_tensor(
+                &config,
+                &mel_filters,
+                &pcm[regions[0].start..first_end],
+                &device,
+            )?;
             let (token, code) = detect_language(model.clone(), &tokenizer, &first_mel)?;
             on_language(code);
             Some(token)
